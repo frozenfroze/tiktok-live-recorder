@@ -104,6 +104,9 @@ celerybeat.pid
 # Environments
 .env
 .venv
+
+# Local compose file: it may hold a real TikTok cookie (see FORK.md)
+docker-compose.yml
 env/
 venv/
 ENV/

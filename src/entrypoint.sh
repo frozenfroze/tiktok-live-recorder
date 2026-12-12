@@ -2,17 +2,19 @@
 set -e
 
 # Update cookies.json with environment variables
-if [ -n "$TIKTOK_COOKIE" ]; then
+if [ -n "$TIKTOK_COOKIE" ] && [ -z "$CONFIG_DIR" ]; then
     echo "Updating sessionid_ss in cookies.json"
     sed -i "s/\"sessionid_ss\": \"[^\"]*\"/\"sessionid_ss\": \"$TIKTOK_COOKIE\"/" /app/cookies.json
 fi
 
-if [ -n "$TIKTOK_DC" ]; then
+if [ -n "$TIKTOK_DC" ] && [ -z "$CONFIG_DIR" ]; then
     echo "Updating tt-target-idc in cookies.json"
     sed -i "s/\"tt-target-idc\": \"[^\"]*\"/\"tt-target-idc\": \"$TIKTOK_DC\"/" /app/cookies.json
 fi
 
-echo "Cookies configuration updated"
+if [ -z "$CONFIG_DIR" ]; then
+    echo "Cookies configuration updated"
+fi
 
 # Build extra args conditionally so unset/empty values fall back to main.py's own defaults
 EXTRA_ARGS=()

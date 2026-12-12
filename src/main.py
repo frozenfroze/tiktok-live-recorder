@@ -5,12 +5,13 @@ import multiprocessing
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-def record_user(config):
-    from core.tiktok_recorder import TikTokRecorder, proxy_hint
+def record_user(config, stop_event=None):
+    from core.tiktok_recorder import proxy_hint
+    from resilience.recorder import build_recorder
     from utils.logger_manager import logger
 
     try:
-        TikTokRecorder(config).run()
+        build_recorder(config, stop_event).run()
     except Exception as e:
         logger.error(f"{e}", exc_info=True)
         proxy_hint(config.proxy, e)
@@ -36,6 +37,11 @@ def _build_config(args, mode, cookies, user=None):
 
 
 def run_recordings(args, mode, cookies):
+    from resilience.supervisor import run_supervisor, users_file_mode
+
+    if users_file_mode(args, mode):
+        return run_supervisor(args, mode, cookies, _build_config, record_user)
+
     if isinstance(args.user, list):
         processes = []
         for user in args.user:
@@ -83,6 +89,10 @@ def main():
                 exit()
         else:
             logger.info("Skipped update check\n")
+
+        from resilience.config_setup import prepare_config_dir
+
+        prepare_config_dir(os.path.dirname(os.path.abspath(__file__)))
 
         # read cookies from the config file
         cookies = read_cookies()

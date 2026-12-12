@@ -1,6 +1,8 @@
 import logging
 from logging.handlers import RotatingFileHandler
 
+from resilience.paths import log_file_path
+
 
 class MaxLevelFilter(logging.Filter):
     """
@@ -52,7 +54,7 @@ class LoggerManager:
             # 3) File handler — DEBUG level, includes full stack traces
             #    Rotates at 5 MB, keeps 3 backups
             file_handler = RotatingFileHandler(
-                "tiktok-recorder.log",
+                log_file_path(),
                 maxBytes=5 * 1024 * 1024,
                 backupCount=3,
                 encoding="utf-8",

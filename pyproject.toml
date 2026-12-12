@@ -23,6 +23,7 @@ dev = [
     "pre-commit>=4.3.0",
     "bump-my-version>=0.32.0",
     "pytest",
+    "pytest-cov>=7.1.0",
 ]
 
 [project.urls]

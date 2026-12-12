@@ -134,7 +134,10 @@ def validate_and_parse_args():
         )
 
     if args.mode in ["manual", "automatic"]:
-        if not args.user and not args.room_id and not args.url:
+        from resilience.paths import config_dir
+
+        users_file = args.mode == "automatic" and config_dir() is not None
+        if not args.user and not args.room_id and not args.url and not users_file:
             raise ArgsParseError(
                 "Missing URL, username, or room ID. Please provide one of these parameters."
             )
