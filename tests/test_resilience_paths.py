@@ -10,6 +10,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
 
@@ -99,6 +101,34 @@ class TestLogFile:
 
         assert Path(paths.log_file_path()) == config / "tiktok-recorder.log"
         assert config.is_dir()
+
+    def test_a_config_folder_that_cannot_be_created_stops_start_up(
+        self, monkeypatch, tmp_path
+    ):
+        blocker = tmp_path / "config"
+        blocker.write_text("a file where the config folder should be")
+        monkeypatch.setenv("CONFIG_DIR", str(blocker))
+
+        with pytest.raises(OSError):
+            paths.log_file_path()
+
+    def test_the_logger_does_not_fall_back_when_its_folder_cannot_be_created(
+        self, tmp_path
+    ):
+        # The logger is created once per process, so it is imported fresh here.
+        blocker = tmp_path / "config"
+        blocker.write_text("a file where the config folder should be")
+        work = tmp_path / "work"
+        work.mkdir()
+        env = dict(os.environ, CONFIG_DIR=str(blocker), PYTHONPATH=str(SRC))
+        code = "from utils.logger_manager import logger"
+
+        result = subprocess.run(
+            [sys.executable, "-c", code], cwd=work, env=env, capture_output=True
+        )
+
+        assert result.returncode != 0
+        assert not (work / "tiktok-recorder.log").exists()
 
     def test_logger_writes_into_the_config_folder(self, tmp_path):
         # The logger is created once per process, so it is imported fresh here.

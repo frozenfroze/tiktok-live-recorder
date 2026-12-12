@@ -331,6 +331,33 @@ class TestMainStartup:
         )
         assert len(ran) == 1
 
+    def test_a_config_folder_that_cannot_be_created_stops_start_up(
+        self, monkeypatch, clean_env, caplog
+    ):
+        import utils.args_handler
+        import utils.dependencies
+        import utils.utils
+
+        blocker = clean_env.tmp / "config"
+        blocker.write_text("a file where the config folder should be")
+        monkeypatch.setenv("CONFIG_DIR", str(blocker))
+        monkeypatch.setattr(
+            utils.args_handler,
+            "validate_and_parse_args",
+            lambda: (_args(user="alice"), Mode.AUTOMATIC),
+        )
+        monkeypatch.setattr(utils.dependencies, "check_ffmpeg", lambda path: None)
+        read = []
+        monkeypatch.setattr(utils.utils, "read_cookies", lambda: read.append(1) or {})
+        ran = []
+        monkeypatch.setattr(main, "run_recordings", lambda *a: ran.append(a))
+
+        main.main()
+
+        assert read == []
+        assert ran == []
+        assert str(blocker) in caplog.text
+
 
 class TestUnsetIsUnchanged:
     """With CONFIG_DIR unset, the upstream paths behave exactly as before."""

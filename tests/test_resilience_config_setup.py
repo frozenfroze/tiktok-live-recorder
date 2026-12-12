@@ -3,9 +3,12 @@
 # TIKTOK_COOKIE and TIKTOK_DC into the config folder's cookies.json.
 # A pass means a fresh config folder gets working defaults, hand-made files are
 # never overwritten, the cookie lands in the config folder (never in a log
-# line), and a broken cookies.json stops start-up instead of being replaced.
+# line), and a broken cookies.json or a config folder that cannot be created
+# or written stops start-up instead of falling back.
+import errno
 import json
 import logging
+import shutil
 import sys
 from pathlib import Path
 
@@ -55,6 +58,27 @@ class TestSeeding:
 
         assert config.is_dir()
         assert (config / "recordings").is_dir()
+
+    def test_a_folder_that_cannot_be_created_stops_start_up(self, config, defaults_dir):
+        config.write_text("a file where the config folder should be")
+
+        with pytest.raises(OSError):
+            prepare_config_dir(defaults_dir, environ=_environ(config))
+
+        assert config.read_text() == "a file where the config folder should be"
+
+    def test_a_default_that_cannot_be_copied_stops_start_up(
+        self, config, defaults_dir, monkeypatch
+    ):
+        def full_disk(src, dst, *args, **kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device", str(dst))
+
+        monkeypatch.setattr(shutil, "copyfile", full_disk)
+
+        with pytest.raises(OSError) as raised:
+            prepare_config_dir(defaults_dir, environ=_environ(config))
+
+        assert raised.value.errno == errno.ENOSPC
 
     def test_missing_files_are_copied_from_the_bundled_defaults(
         self, config, defaults_dir
@@ -161,6 +185,24 @@ class TestCookieEnv:
 
         assert "Updated sessionid_ss" in caplog.text
         assert "very-secret-cookie-value" not in caplog.text
+
+    def test_a_cookie_that_cannot_be_written_stops_start_up(
+        self, config, defaults_dir, monkeypatch
+    ):
+        prepare_config_dir(defaults_dir, environ=_environ(config))
+
+        def full_disk(self, *args, **kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device", str(self))
+
+        monkeypatch.setattr(Path, "write_text", full_disk)
+
+        with pytest.raises(OSError) as raised:
+            prepare_config_dir(
+                defaults_dir, environ=_environ(config, TIKTOK_COOKIE="new-cookie")
+            )
+
+        assert raised.value.errno == errno.ENOSPC
+        assert json.loads((config / "cookies.json").read_bytes()) == DEFAULT_COOKIES
 
     def test_invalid_cookies_file_stops_start_up_and_is_left_untouched(
         self, config, defaults_dir

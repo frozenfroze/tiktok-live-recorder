@@ -453,6 +453,48 @@ class TestFailedConversion:
         assert "attempt 1 of 3" in caplog.text
         assert "Could not handle" not in caplog.text
 
+    def test_a_counter_whose_raw_file_is_gone_is_removed(self, folders, make_sweeper):
+        # The raw file was removed by hand between checks.
+        _make(folders.work / f"{RAW}.attempts", b"2")
+
+        make_sweeper(attempts=AttemptStore(folders.work)).sweep()
+
+        assert _names(folders.work) == []
+
+    @pytest.mark.parametrize("where", ["work", "output"])
+    def test_a_counter_whose_raw_file_is_still_there_is_kept(
+        self, folders, make_sweeper, where
+    ):
+        _make(getattr(folders, where) / RAW, age=60)
+        _make(folders.work / f"{RAW}.attempts", b"2")
+
+        make_sweeper(attempts=AttemptStore(folders.work)).sweep()
+
+        assert AttemptStore(folders.work).get(RAW) == 2
+
+    def test_another_users_counter_is_kept_when_its_raw_file_is_gone(
+        self, folders, make_sweeper
+    ):
+        counter = f"TK_bob_{STAMP}_flv.mp4.attempts"
+        _make(folders.work / counter, b"2")
+
+        make_sweeper(attempts=AttemptStore(folders.work)).sweep()
+
+        assert _names(folders.work) == [counter]
+
+    def test_counters_are_kept_while_the_output_folder_cannot_be_listed(
+        self, tmp_path, folders, make_sweeper
+    ):
+        not_a_folder = tmp_path / "out-file"
+        not_a_folder.write_bytes(b"x")
+        _make(folders.work / f"{RAW}.attempts", b"2")
+
+        make_sweeper(
+            output_dir=not_a_folder, attempts=AttemptStore(folders.work)
+        ).sweep()
+
+        assert AttemptStore(folders.work).get(RAW) == 2
+
 
 class TestQuarantine:
     """The third counted failure parks the raw file in <output>/failed/ for good."""
@@ -639,7 +681,12 @@ class TestOwnership:
         assert _names(folders.output) == [RAW]
 
     def test_unknown_names_are_untouched(self, folders, make_sweeper):
-        names = [f"{MP4}.partial", f"{RAW}.attempts", "notes.txt", "alice.mp4"]
+        names = [
+            f"{MP4}.partial",
+            f"{self.OTHER_RAW}.attempts",
+            "notes.txt",
+            "alice.mp4",
+        ]
         for name in names:
             _make(folders.work / name, b"x")
             _make(folders.output / name, b"x")

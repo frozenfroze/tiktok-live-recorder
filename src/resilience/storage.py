@@ -197,6 +197,16 @@ class AttemptStore:
             self._path(name).write_text(str(count))
         return count
 
+    def names(self) -> list[str]:
+        """The raw file names that have a count."""
+        if self.directory is None:
+            return list(self._memory)
+        return [
+            entry.removesuffix(".attempts")
+            for entry in os.listdir(self.directory)
+            if entry.endswith(".attempts")
+        ]
+
     def clear(self, name) -> None:
         if self.directory is None:
             self._memory.pop(name, None)

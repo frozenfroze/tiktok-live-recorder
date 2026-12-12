@@ -327,8 +327,12 @@ class WafBackoff:
                 continue
             except OSError:
                 return False
-            with os.fdopen(fd, "w") as claim:
-                claim.write(repr(now))
+            try:
+                with os.fdopen(fd, "w") as claim:
+                    claim.write(repr(now))
+            except OSError:
+                _remove(self.claim_path)
+                return False
             return True
         return False
 

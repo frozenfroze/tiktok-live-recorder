@@ -385,6 +385,36 @@ class TestProbe:
         assert make_gate().permission() == "wait"
         assert (tmp_path / STATE).exists()
 
+    def test_a_claim_that_cannot_be_written_means_wait_and_leaves_no_claim(
+        self, due, make_gate, tmp_path, monkeypatch
+    ):
+        # A full config disk: the claim is created, but its time cannot be written.
+        real_fdopen = os.fdopen
+
+        class FullDiskFile:
+            def __init__(self, fd):
+                self._file = real_fdopen(fd, "w")
+
+            def write(self, data):
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self._file.close()
+                return False
+
+        monkeypatch.setattr(os, "fdopen", lambda fd, *a, **k: FullDiskFile(fd))
+        gate = make_gate()
+
+        assert gate.permission() == "wait"
+        assert not (tmp_path / CLAIM).exists()
+        assert (tmp_path / STATE).exists()
+
+        monkeypatch.setattr(os, "fdopen", real_fdopen)
+        assert gate.permission() == "probe"
+
 
 class TestClaimRaces:
     """Two gates racing for one claim never both probe."""

@@ -1,5 +1,5 @@
 # Rule: plan section 4A, the per-user automatic loop, and the loop's side of
-# section 4F (approval items 1, 3, 4, 11, 13, 22, 25, 29 to 32).
+# section 4F (approval items 1, 3, 4, 11, 13, 19, 22, 25, 29 to 32).
 # Checks ResilientRecorder: disk full no longer ends the loop, each check
 # sweeps first, the stop flag never cuts a recording, the work folder is used
 # when CONFIG_DIR is set, and no TikTok call is made while the WAF gate says
@@ -619,6 +619,43 @@ class TestRecordingFolder:
         assert len(env.converted) == 1
         assert Path(env.converted[0]).parent == work
         assert list(env.out.iterdir()) == []
+
+    def test_telegram_uploads_the_mp4_from_the_work_folder_before_it_is_moved(
+        self, monkeypatch, env
+    ):
+        work = env.tmp / "config" / "recordings"
+        work.mkdir(parents=True)
+        monkeypatch.setenv("CONFIG_DIR", str(env.tmp / "config"))
+
+        def convert(file, bitrate=None, ffmpeg_path=None):
+            mp4 = Path(file).with_name(Path(file).name.replace("_flv.mp4", ".mp4"))
+            mp4.write_bytes(b"video")
+            return str(mp4)
+
+        uploads = []
+
+        class FakeTelegram:
+            def upload(self, path):
+                uploads.append(
+                    (Path(path), Path(path).exists(), list(env.out.iterdir()))
+                )
+
+        monkeypatch.setattr(VideoManagement, "convert_to_mp4", convert)
+        monkeypatch.setitem(
+            sys.modules, "upload.telegram", SimpleNamespace(Telegram=FakeTelegram)
+        )
+        api = ScriptedAPI(env.events, lookups=["room1"], alive=[True, True, False])
+        stop = FakeStop(env.events, stop_after_waits=1)
+        recorder = make_recorder(env, api, stop=stop, sweeper=FakeSweeper(env.events))
+        recorder.use_telegram = True
+
+        recorder.automatic_mode()
+
+        assert len(uploads) == 1
+        path, existed, output_files = uploads[0]
+        assert path.parent == work
+        assert existed
+        assert output_files == []
 
     def test_config_dir_unset_records_into_the_output_folder(self, env):
         api = ScriptedAPI(env.events, lookups=["room1"], alive=[True, True, False])

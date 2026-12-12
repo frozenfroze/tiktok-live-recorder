@@ -569,6 +569,15 @@ class TestAttemptStore:
         assert store.get(self.NAME) == 0
         assert AttemptStore(None).get(self.NAME) == 0
 
+    @pytest.mark.parametrize("on_disk", [True, False], ids=["file", "memory"])
+    def test_names_lists_every_counted_raw_file(self, tmp_path, on_disk):
+        store = AttemptStore(tmp_path if on_disk else None)
+        (tmp_path / "notes.txt").write_text("x")
+        store.increment(self.NAME)
+        store.increment(self.OTHER)
+
+        assert sorted(store.names()) == sorted([self.NAME, self.OTHER])
+
     def test_an_unreadable_count_starts_again_from_zero(self, tmp_path):
         (tmp_path / f"{self.NAME}.attempts").write_text("not a number")
         store = AttemptStore(tmp_path)

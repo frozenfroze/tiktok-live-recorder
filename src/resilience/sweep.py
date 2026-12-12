@@ -54,7 +54,8 @@ class Sweeper:
     # Public API
 
     def sweep(self) -> None:
-        """Delete broken outputs, convert idle raw files, move finished files."""
+        """Delete broken outputs, convert idle raw files, move finished files,
+        forget the attempt counts of raw files that are gone."""
         try:
             folders = self._listable_folders()
             for folder in folders:
@@ -63,6 +64,7 @@ class Sweeper:
                 self._for_each_own_file(folder, self._handle_raw)
             if self._work_folder_moves() and self.staging_dir in folders:
                 self._for_each_own_file(self.staging_dir, self._deliver_if_finished)
+            self._forget_counts_of_missing_files()
         except Exception as ex:
             logger.error(f"Sweep for @{self.user} failed: {ex}", exc_info=True)
 
@@ -224,6 +226,23 @@ class Sweeper:
             )
             return
         logger.info(f"Moved {path.name} to {self.output_dir}")
+
+    # Step 4: attempt counts of raw files that are gone
+
+    def _forget_counts_of_missing_files(self) -> None:
+        try:
+            present = set()
+            for folder in self._folders():
+                present.update(os.listdir(folder))
+            counted = self.attempts.names()
+        except OSError:
+            return
+        for name in counted:
+            parsed = parse_recording_name(name)
+            if parsed is None or parsed.user != self.user or parsed.kind != "raw":
+                continue
+            if name not in present:
+                self.attempts.clear(name)
 
 
 def _same_folder(a, b) -> bool:
