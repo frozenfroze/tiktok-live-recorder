@@ -386,7 +386,7 @@ class TestProbe:
         assert (tmp_path / STATE).exists()
 
     def test_a_claim_that_cannot_be_written_means_wait_and_leaves_no_claim(
-        self, due, make_gate, tmp_path, monkeypatch
+        self, due, make_gate, tmp_path, monkeypatch, caplog
     ):
         # A full config disk: the claim is created, but its time cannot be written.
         real_fdopen = os.fdopen
@@ -411,6 +411,7 @@ class TestProbe:
         assert gate.permission() == "wait"
         assert not (tmp_path / CLAIM).exists()
         assert (tmp_path / STATE).exists()
+        assert _count(caplog, "Could not write the WAF probe claim") == 1
 
         monkeypatch.setattr(os, "fdopen", real_fdopen)
         assert gate.permission() == "probe"

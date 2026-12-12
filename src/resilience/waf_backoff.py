@@ -330,8 +330,12 @@ class WafBackoff:
             try:
                 with os.fdopen(fd, "w") as claim:
                     claim.write(repr(now))
-            except OSError:
+            except OSError as ex:
                 _remove(self.claim_path)
+                logger.warning(
+                    f"Could not write the WAF probe claim {self.claim_path}: {ex}. "
+                    "Waiting"
+                )
                 return False
             return True
         return False
