@@ -40,6 +40,25 @@ WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
 COPY --from=builder /app /app
 
+# Clean up existing /app/recordings if it exists, then symlink to the volume mount
+RUN if [ -d "/app/recordings" ]; then \
+      rm -rf /app/recordings && \
+      echo "Removed existing /app/recordings directory"; \
+    fi
+
+RUN mkdir -p /recordings && chmod 777 /recordings
+
+RUN ln -s /recordings /app/recordings
+
+# Set environment defaults
+ENV TIKTOK_USER=""
+ENV TIKTOK_COOKIE=""
+ENV TIKTOK_DC=""
+ENV INTERVAL=""
+ENV MODE="automatic"
+
+VOLUME /recordings
+
 RUN chmod +x /app/entrypoint.sh
 
 ENTRYPOINT ["/app/entrypoint.sh"]
