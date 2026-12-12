@@ -91,10 +91,11 @@ class FakeStop:
 
 
 class FakeSweeper:
-    def __init__(self, events, waiting=0, error=None):
+    def __init__(self, events, waiting=0, error=None, count_error=None):
         self.events = events
         self.waiting = waiting
         self.error = error
+        self.count_error = count_error
 
     def sweep(self):
         self.events.append("sweep")
@@ -102,6 +103,8 @@ class FakeSweeper:
             raise self.error
 
     def waiting_count(self):
+        if self.count_error:
+            raise self.count_error
         return self.waiting
 
 
@@ -142,10 +145,15 @@ class ScriptedAPI:
         self.chunk = chunk
         self.live_urls = ["https://cdn.example/live.flv"]
         self.on_download = None
+        self.room_user = "alice"
 
     @property
     def lookup_count(self):
         return self.events.count("lookup")
+
+    def get_user_from_room_id(self, room_id):
+        self.events.append("user lookup")
+        return self.room_user
 
     def get_room_id_from_user(self, user):
         self.events.append("lookup")
@@ -178,6 +186,16 @@ class ScriptedAPI:
         if self.on_download:
             self.on_download()
         yield self.chunk
+
+
+class UrlAPI(ScriptedAPI):
+    """ScriptedAPI whose -url helper makes the room lookup itself, as upstream's does."""
+
+    def get_room_and_user_from_url(self, live_url):
+        return "alice", self.get_room_id_from_user("alice")
+
+
+LIVE_URL = "https://www.tiktok.com/@alice/live"
 
 
 class FailingWriteFile:
@@ -246,14 +264,20 @@ def make_recorder(
     output="out",
     interval=INTERVAL,
     room_id=None,
+    user="alice",
+    mode=Mode.AUTOMATIC,
+    proxy=None,
+    url=None,
 ):
     config = RecorderConfig(
-        mode=Mode.AUTOMATIC,
-        user="alice",
+        mode=mode,
+        url=url,
+        user=user,
         room_id=room_id,
         cookies={},
         automatic_interval=interval,
         output=str(env.out) if output == "out" else output,
+        proxy=proxy,
     )
     recorder = ResilientRecorder(
         config, stop_event=stop, sweeper=sweeper, waf_backoff=gate
@@ -550,6 +574,34 @@ class TestStopRequest:
 
         assert "stopped with" not in caplog.text
 
+    def test_a_waiting_count_that_fails_still_ends_quietly(self, env, caplog):
+        caplog.set_level(logging.DEBUG)
+        api = ScriptedAPI(env.events)
+        stop = FakeStop(env.events)
+        stop.set()
+        sweeper = FakeSweeper(env.events, count_error=OSError(errno.EIO, "io"))
+
+        make_recorder(env, api, stop=stop, sweeper=sweeper).automatic_mode()
+
+        assert "Could not count waiting files for @alice" in caplog.text
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+    def test_a_stop_before_the_username_is_known_ends_without_a_sweep_error(
+        self, env, caplog
+    ):
+        # -room_id without -user: no username, so no sweeper, until start-up.
+        caplog.set_level(logging.DEBUG)
+        api = ScriptedAPI(env.events)
+        stop = FakeStop(env.events)
+        stop.set()
+        recorder = make_recorder(env, api, stop=stop, user=None, room_id="room9")
+
+        recorder.run()
+
+        assert api.events == []
+        assert "Sweep for" not in caplog.text
+        assert "Could not count" not in caplog.text
+
 
 class TestRecordingFolder:
     """Raw files go to CONFIG_DIR/recordings when set, else the output folder."""
@@ -729,9 +781,16 @@ def waf_env(monkeypatch, env):
     return env
 
 
-def _run(env, api, gate, stop, start_up=False, room_id=None):
+def _run(env, api, gate, stop, start_up=False, room_id=None, url=None):
     recorder = make_recorder(
-        env, api, stop=stop, sweeper=FakeSweeper(env.events), gate=gate, room_id=room_id
+        env,
+        api,
+        stop=stop,
+        sweeper=FakeSweeper(env.events),
+        gate=gate,
+        room_id=room_id,
+        user=None if url else "alice",
+        url=url,
     )
     if start_up:
         recorder.run()
@@ -943,3 +1002,138 @@ class TestWafPause:
 
         assert api.lookup_count == 0
         assert "blacklist" not in env.events
+
+    def test_a_stop_while_waiting_after_a_start_up_block_ends_at_once(self, waf_env):
+        env = waf_env
+        api = ScriptedAPI(env.events, lookups=[waf_block()])
+        stop = FakeStop(env.events, stop_after_waits=1)
+
+        _run(env, api, FakeGate(env.events), stop, start_up=True)
+
+        assert _loop_events(env.events) == ["sweep", "lookup", "wait"]
+        assert ("blocked", "alice", False) in env.events
+
+    def test_a_start_up_probe_that_fails_before_any_room_lookup_is_released(
+        self, waf_env
+    ):
+        # -room_id: start-up makes no room lookup, then fails on the network.
+        env = waf_env
+        api = ScriptedAPI(env.events)
+
+        def alive(room_id):
+            raise ConnectionError("network down")
+
+        api.is_room_alive = alive
+        stop = FakeStop(env.events)
+
+        with pytest.raises(ConnectionError):
+            _run(
+                env,
+                api,
+                FakeGate(env.events, answers=["probe"]),
+                stop,
+                start_up=True,
+                room_id="room9",
+            )
+
+        reports = [e for e in env.events if isinstance(e, tuple)]
+        assert reports == [("release",)]
+        assert api.lookup_count == 0
+
+    @pytest.mark.parametrize(
+        "answer, probe", [("check", False), ("probe", True)], ids=["check", "probe"]
+    )
+    def test_a_block_in_the_start_up_lookup_of_a_url_is_reported(
+        self, waf_env, answer, probe
+    ):
+        # -url: upstream's URL helper makes the room lookup itself.
+        env = waf_env
+        api = UrlAPI(env.events, lookups=[waf_block()])
+        stop = FakeStop(env.events, stop_after_waits=1)
+
+        _run(env, api, FakeGate(env.events, answers=[answer]), stop, True, url=LIVE_URL)
+
+        reports = [e for e in env.events if isinstance(e, tuple)]
+        assert reports == [("blocked", "alice", probe)]
+        assert api.lookup_count == 1
+
+    def test_a_clean_start_up_probe_of_a_url_makes_one_lookup(self, waf_env):
+        env = waf_env
+        api = UrlAPI(env.events, lookups=["room1"])
+        stop = FakeStop(env.events, stop_after_waits=1)
+        gate = FakeGate(env.events, answers=["probe"], default="wait")
+
+        _run(env, api, gate, stop, start_up=True, url=LIVE_URL)
+
+        reports = [e for e in env.events if isinstance(e, tuple)]
+        assert reports == [("clear", "alice", True)]
+        assert api.lookup_count == 1
+
+
+class TestUpstreamStartUp:
+    """Start-up outside the fork's loop, and what upstream's _setup leaves behind."""
+
+    def test_a_non_automatic_recorder_runs_upstreams_start_up_without_the_gate(
+        self, env
+    ):
+        api = ScriptedAPI(env.events, lookups=["room1"])
+        recorder = make_recorder(
+            env,
+            api,
+            mode=Mode.MANUAL,
+            sweeper=FakeSweeper(env.events),
+            gate=FakeGate(env.events, default="wait"),
+        )
+
+        recorder._setup()
+
+        assert _loop_events(env.events) == ["lookup"]
+        assert recorder.room_id == "room1"
+        assert env.sleeps == []
+
+    def test_the_direct_connection_upstream_builds_for_a_proxy_is_kept(
+        self, monkeypatch, env
+    ):
+        built = []
+
+        def build_api(proxy=None, cookies=None):
+            built.append(SimpleNamespace(proxy=proxy))
+            return built[-1]
+
+        monkeypatch.setattr(tiktok_recorder, "TikTokAPI", build_api)
+        api = ScriptedAPI(env.events, lookups=["room1"])
+        recorder = make_recorder(
+            env,
+            api,
+            proxy="http://proxy.example:8080",
+            sweeper=FakeSweeper(env.events),
+            gate=FakeGate(env.events),
+        )
+
+        recorder._setup()
+
+        assert api.lookup_count == 1
+        assert recorder.tiktok is built[-1]
+        assert recorder.tiktok.proxy is None
+
+    def test_a_user_known_only_after_start_up_is_swept_from_the_first_check(
+        self, env, caplog
+    ):
+        # -room_id without -user: upstream's start-up resolves the username.
+        stale = env.out / "TK_bob_2026.01.02_03-04-05_flv.mp4"
+        stale.write_bytes(b"raw")
+        idle_since = stale.stat().st_mtime - 2 * 3600
+        os.utime(stale, (idle_since, idle_since))
+        api = ScriptedAPI(env.events)
+        api.room_user = "bob"
+        stop = FakeStop(env.events, stop_after_waits=1)
+        recorder = make_recorder(
+            env, api, stop=stop, user=None, room_id="room9", gate=FakeGate(env.events)
+        )
+
+        recorder.run()
+
+        assert recorder.user == "bob"
+        assert env.converted == [str(stale)]
+        assert env.events.index("user lookup") < env.events.index("convert")
+        assert "Sweep for" not in caplog.text

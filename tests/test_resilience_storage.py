@@ -270,6 +270,22 @@ class TestSafeMove:
         assert dest.exists()
         assert not src.exists()
 
+    def test_source_gone_before_its_delete_reports_success_without_a_warning(
+        self, tmp_path, caplog
+    ):
+        src = _make(tmp_path / "work" / f"TK_alice_{STAMP}.mp4")
+        dest = tmp_path / "out" / src.name
+        dest.parent.mkdir()
+
+        def copy_then_lose_source(a, b, *args, **kwargs):
+            shutil.copy2(a, b)
+            os.remove(a)
+
+        assert safe_move(src, dest, copy=copy_then_lose_source) is True
+
+        assert dest.read_bytes() == b"video-bytes" * 100
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
 
 class TestDurableMove:
     """The copy and its folder reach the disk before the source is deleted."""
@@ -322,6 +338,38 @@ class TestDurableMove:
         assert safe_move(src, dest, copy=shutil.copy2) is True
 
         assert not src.exists()
+        assert dest.read_bytes() == b"video-bytes" * 100
+
+    def _refuse_folder_open(self, monkeypatch, folder, err):
+        real_open = os.open
+
+        def open_(path, flags, *args, **kwargs):
+            if Path(path) == folder:
+                raise OSError(err, os.strerror(err))
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", open_)
+
+    def test_a_folder_that_cannot_be_opened_for_sync_still_completes_the_move(
+        self, monkeypatch, move
+    ):
+        src, dest = move
+        self._refuse_folder_open(monkeypatch, dest.parent, errno.EACCES)
+
+        assert safe_move(src, dest, copy=shutil.copy2) is True
+
+        assert not src.exists()
+        assert dest.read_bytes() == b"video-bytes" * 100
+
+    def test_a_folder_that_fails_to_open_for_sync_keeps_the_source(
+        self, monkeypatch, move
+    ):
+        src, dest = move
+        self._refuse_folder_open(monkeypatch, dest.parent, errno.EIO)
+
+        assert safe_move(src, dest, copy=shutil.copy2) is False
+
+        assert src.exists()
         assert dest.read_bytes() == b"video-bytes" * 100
 
 
@@ -427,6 +475,46 @@ class TestMoveToFailed:
 
         assert src.exists()
 
+    def _refuse_rename_of(self, monkeypatch, src, err):
+        real_replace = os.replace
+
+        def replace(a, b, *args, **kwargs):
+            if Path(a) == src:
+                raise OSError(err, os.strerror(err))
+            return real_replace(a, b, *args, **kwargs)
+
+        monkeypatch.setattr(os, "replace", replace)
+
+    def test_a_failed_rename_on_the_same_disk_keeps_the_source_without_a_copy(
+        self, monkeypatch, tmp_path
+    ):
+        src = _make(tmp_path / "out" / f"TK_alice_{STAMP}_flv.mp4")
+        failed = tmp_path / "out" / "failed"
+        self._refuse_rename_of(monkeypatch, src, errno.EIO)
+
+        def no_copy(*args, **kwargs):
+            pytest.fail("a second copy was made after a failed rename")
+
+        assert move_to_failed(src, failed, copy=no_copy) is False
+
+        assert src.read_bytes() == b"video-bytes" * 100
+        assert not (failed / src.name).exists()
+
+    def test_a_cross_device_rename_on_the_same_disk_uses_the_safe_move(
+        self, monkeypatch, tmp_path
+    ):
+        # Two mounts of one device: st_dev matches, the rename still says EXDEV.
+        src = _make(tmp_path / "work" / f"TK_alice_{STAMP}_flv.mp4")
+        failed = tmp_path / "out" / "failed"
+        self._refuse_rename_of(monkeypatch, src, errno.EXDEV)
+        copy = RecordingCopy()
+
+        assert move_to_failed(src, failed, copy=copy) is True
+
+        assert copy.calls
+        assert (failed / src.name).read_bytes() == b"video-bytes" * 100
+        assert not src.exists()
+
 
 class TestAttemptStore:
     """The conversion attempt counter, on disk or in memory."""
@@ -480,3 +568,10 @@ class TestAttemptStore:
         store.clear(self.NAME)
         assert store.get(self.NAME) == 0
         assert AttemptStore(None).get(self.NAME) == 0
+
+    def test_an_unreadable_count_starts_again_from_zero(self, tmp_path):
+        (tmp_path / f"{self.NAME}.attempts").write_text("not a number")
+        store = AttemptStore(tmp_path)
+
+        assert store.get(self.NAME) == 0
+        assert store.increment(self.NAME) == 1

@@ -150,6 +150,26 @@ class TestBrokenOutput:
         assert convert.calls == [str(folders.output / RAW)]
         assert (folders.output / MP4).read_bytes() == b"converted:" + RAW_BYTES
 
+    def test_a_broken_output_that_cannot_be_deleted_is_never_delivered(
+        self, monkeypatch, folders, make_sweeper, caplog
+    ):
+        _make(folders.work / RAW, age=60)
+        broken = _make(folders.work / MP4, b"broken", age=60)
+        real_unlink = os.unlink
+
+        def unlink(path, *args, **kwargs):
+            if Path(path) == broken:
+                raise PermissionError(errno.EACCES, "busy")
+            return real_unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "unlink", unlink)
+
+        make_sweeper().sweep()
+
+        assert _names(folders.work) == [MP4, RAW]
+        assert _names(folders.output) == []
+        assert f"Could not handle {MP4}" in caplog.text
+
 
 class TestRawConversion:
     """Idle raw files are converted after 1 hour; space is checked first."""
@@ -278,6 +298,54 @@ class TestRawConversion:
         assert _names(folders.output) == [MP4]
         assert _names(folders.work) == [RAW_2]
 
+    def test_free_space_is_read_from_the_disk_by_default(
+        self, monkeypatch, folders, caplog
+    ):
+        _make(folders.output / RAW)
+        asked = []
+        real_disk_usage = shutil.disk_usage
+
+        def disk_usage(folder):
+            asked.append(Path(folder))
+            return real_disk_usage(folder)._replace(free=len(RAW_BYTES) - 1)
+
+        monkeypatch.setattr(shutil, "disk_usage", disk_usage)
+        convert = FakeConverter()
+
+        Sweeper("alice", folders.output, None, convert=convert, now=lambda: NOW).sweep()
+
+        assert convert.calls == []
+        assert folders.output in asked
+        assert "Not enough free space" in caplog.text
+
+    def test_the_default_converter_is_upstreams_at_the_time_of_the_sweep(
+        self, monkeypatch, folders
+    ):
+        _make(folders.output / RAW)
+        sweeper = Sweeper(
+            "alice",
+            folders.output,
+            None,
+            bitrate="1M",
+            ffmpeg_path="/bin/ff",
+            now=lambda: NOW,
+            free_bytes=lambda folder: 10**12,
+        )
+        seen = []
+
+        def convert(file, bitrate=None, ffmpeg_path=None):
+            seen.append((file, bitrate, ffmpeg_path))
+            return FakeConverter()(file, bitrate, ffmpeg_path)
+
+        monkeypatch.setattr(
+            "utils.video_management.VideoManagement.convert_to_mp4", convert
+        )
+
+        sweeper.sweep()
+
+        assert seen == [(str(folders.output / RAW), "1M", "/bin/ff")]
+        assert _names(folders.output) == [MP4]
+
 
 class TestFailedConversion:
     """A failed conversion deletes its broken output, keeps the raw file, and counts."""
@@ -355,6 +423,35 @@ class TestFailedConversion:
 
         assert _names(folders.output) == [RAW]
         assert AttemptStore(folders.work).get(RAW) == 1
+
+    def test_a_failed_hls_conversion_deletes_its_broken_output(
+        self, folders, make_sweeper
+    ):
+        hls = f"TK_alice_{STAMP}_hls.ts"
+        _make(folders.output / hls)
+
+        make_sweeper(
+            convert=FakeConverter("fail"), attempts=AttemptStore(folders.work)
+        ).sweep()
+
+        assert _names(folders.output) == [hls]
+        assert AttemptStore(folders.work).get(hls) == 1
+
+    def test_a_converter_that_fails_before_writing_anything_counts_one(
+        self, folders, make_sweeper, caplog
+    ):
+        _make(folders.output / RAW)
+        attempts = AttemptStore(folders.work)
+
+        def convert(file, bitrate=None, ffmpeg_path=None):
+            raise RuntimeError("ffmpeg not found")
+
+        make_sweeper(convert=convert, attempts=attempts).sweep()
+
+        assert _names(folders.output) == [RAW]
+        assert attempts.get(RAW) == 1
+        assert "attempt 1 of 3" in caplog.text
+        assert "Could not handle" not in caplog.text
 
 
 class TestQuarantine:
@@ -572,6 +669,21 @@ class TestOwnership:
 
         assert make_sweeper().waiting_count() == 2
 
+    def test_a_folder_named_like_a_recording_is_not_a_recording(
+        self, folders, make_sweeper, caplog
+    ):
+        (folders.work / RAW).mkdir()
+        _make(folders.work / RAW_2, age=60)
+        convert = FakeConverter()
+        sweeper = make_sweeper(convert=convert)
+
+        sweeper.sweep()
+
+        assert sweeper.waiting_count() == 1
+        assert convert.calls == []
+        assert (folders.work / RAW).is_dir()
+        assert not _warned(caplog)
+
 
 class FailingAttempts(AttemptStore):
     def __init__(self, bad_name):
@@ -624,3 +736,49 @@ class TestSweepNeverRaises:
         assert (folders.output / MP4).exists()
         assert (folders.output / bad).exists()
         assert "unexpected counter error" in caplog.text
+
+    def test_a_folder_that_stops_listing_mid_sweep_leaves_the_other_swept(
+        self, monkeypatch, folders, make_sweeper, caplog
+    ):
+        _make(folders.work / RAW_2)
+        _make(folders.output / RAW)
+        real_listdir = os.listdir
+        work_listings = []
+
+        def listdir(path):
+            if Path(path) == folders.work:
+                work_listings.append(path)
+                if len(work_listings) > 1:
+                    raise PermissionError(errno.EACCES, "Permission denied")
+            return real_listdir(path)
+
+        monkeypatch.setattr(os, "listdir", listdir)
+
+        make_sweeper().sweep()
+
+        assert _names(folders.output) == [MP4]
+        assert (folders.work / RAW_2).read_bytes() == RAW_BYTES
+        assert f"Cannot list {folders.work}" in caplog.text
+        assert "Sweep for" not in caplog.text
+
+    def test_an_unexpected_error_outside_one_file_is_logged_and_not_raised(
+        self, monkeypatch, folders, make_sweeper, caplog
+    ):
+        def listdir(path):
+            raise RuntimeError("unexpected listing error")
+
+        monkeypatch.setattr(os, "listdir", listdir)
+
+        make_sweeper().sweep()
+
+        assert "Sweep for @alice failed: unexpected listing error" in caplog.text
+
+    def test_waiting_count_of_an_unlistable_work_folder_is_zero(
+        self, tmp_path, make_sweeper
+    ):
+        not_a_folder = tmp_path / "recordings-file"
+        not_a_folder.write_bytes(b"x")
+
+        sweeper = make_sweeper(staging_dir=not_a_folder, attempts=AttemptStore(None))
+
+        assert sweeper.waiting_count() == 0

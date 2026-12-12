@@ -160,6 +160,55 @@ class TestPauseStart:
         clock.t = restart + FIRST
         assert gate.permission() == "probe"
 
+    @pytest.mark.parametrize("hard_links", [True, False], ids=["links", "no-links"])
+    def test_a_pause_another_gate_starts_mid_report_is_not_started_twice(
+        self, hard_links, make_gate, tmp_path, monkeypatch, caplog
+    ):
+        alice, bob = make_gate(), make_gate()
+        real_link = os.link
+        raced = []
+
+        def link(src, dst, *args, **kwargs):
+            if not raced:
+                # Alice read no pause; bob starts one before alice places hers.
+                raced.append(True)
+                bob.report_blocked("bob", False)
+            if hard_links:
+                return real_link(src, dst, *args, **kwargs)
+            raise OSError(errno.EPERM, os.strerror(errno.EPERM))
+
+        monkeypatch.setattr(os, "link", link)
+
+        alice.report_blocked("alice", False)
+
+        pause_lines = [
+            r.getMessage()
+            for r in caplog.records
+            if "All users stop checking TikTok until" in r.getMessage()
+        ]
+        assert len(pause_lines) == 1
+        assert "@bob" in pause_lines[0]
+        assert _count(caplog, "Could not save the WAF pause") == 0
+        assert alice.permission() == "wait"
+        assert list(tmp_path.glob("*.tmp")) == []
+
+    def test_a_pause_that_cannot_be_placed_pauses_only_the_reporting_gate(
+        self, make_gate, tmp_path, monkeypatch, caplog
+    ):
+        def link(*args, **kwargs):
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+        monkeypatch.setattr(os, "link", link)
+        alice, bob = make_gate(), make_gate()
+
+        alice.report_blocked("alice", False)
+
+        assert _count(caplog, "Could not save the WAF pause") == 1
+        assert not (tmp_path / STATE).exists()
+        assert alice.permission() == "wait"
+        assert bob.permission() == "check"
+        assert list(tmp_path.glob("*.tmp")) == []
+
 
 class TestPausedChecks:
     """Until the wait is over every gate on the folder answers wait."""
@@ -280,6 +329,62 @@ class TestProbe:
         assert not (tmp_path / CLAIM).exists()
         assert bob.permission() == "probe"
 
+    def test_a_clear_lookup_that_was_not_a_probe_changes_nothing(
+        self, due, make_gate, tmp_path, caplog
+    ):
+        gate = make_gate()
+
+        gate.report_clear("alice", False)
+
+        assert (tmp_path / STATE).exists()
+        assert _count(caplog, "released") == 0
+        assert gate.permission() == "probe"
+
+    def test_an_inconclusive_probe_after_the_pause_ended_only_frees_the_claim(
+        self, due, make_gate, tmp_path, caplog
+    ):
+        alice = make_gate()
+        assert alice.permission() == "probe"
+        (tmp_path / STATE).unlink()
+
+        alice.release_probe("alice", TimeoutError("timed out"))
+
+        assert not (tmp_path / STATE).exists()
+        assert not (tmp_path / CLAIM).exists()
+        assert _count(caplog, "no clear answer") == 0
+        assert alice.permission() == "check"
+
+    @pytest.mark.parametrize(
+        "age, answer",
+        [(ABANDONED + 60, "probe"), (60, "wait")],
+        ids=["abandoned", "live"],
+    )
+    def test_a_claim_with_no_time_in_it_is_judged_by_the_file_age(
+        self, due, make_gate, tmp_path, age, answer
+    ):
+        # A prober that died between creating the claim and writing its time.
+        claim = tmp_path / CLAIM
+        claim.write_bytes(b"")
+        written = time.time() - age
+        os.utime(claim, (written, written))
+
+        assert make_gate().permission() == answer
+
+    def test_a_claim_that_cannot_be_created_means_wait(
+        self, due, make_gate, tmp_path, monkeypatch
+    ):
+        real_open = os.open
+
+        def open_(path, flags, *args, **kwargs):
+            if Path(path) == tmp_path / CLAIM:
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", open_)
+
+        assert make_gate().permission() == "wait"
+        assert (tmp_path / STATE).exists()
+
 
 class TestClaimRaces:
     """Two gates racing for one claim never both probe."""
@@ -340,6 +445,72 @@ class TestClaimRaces:
         bob._take_claim = take_after_alice_finishes
 
         assert bob.permission() == answer
+        assert not (tmp_path / CLAIM).exists()
+
+    def test_a_claim_freed_while_it_is_judged_is_taken_at_once(
+        self, make_gate, clock, tmp_path, monkeypatch
+    ):
+        make_gate().report_blocked("old", False)
+        clock.t = BASE + FIRST
+        alice, bob = make_gate(), make_gate()
+        assert alice.permission() == "probe"
+        real_stat = os.stat
+        freed = []
+
+        def stat(path, *args, **kwargs):
+            if Path(path) == tmp_path / CLAIM and not freed:
+                # Bob found the claim taken; alice frees it before he reads it.
+                freed.append(True)
+                alice.clear_claim()
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", stat)
+
+        assert bob.permission() == "probe"
+        assert (tmp_path / CLAIM).exists()
+
+    def test_a_claim_that_keeps_coming_back_is_tried_twice_then_waited_for(
+        self, make_gate, clock, tmp_path, monkeypatch
+    ):
+        make_gate().report_blocked("old", False)
+        clock.t = BASE + FIRST
+        real_open = os.open
+        tries = []
+
+        def open_(path, flags, *args, **kwargs):
+            if Path(path) == tmp_path / CLAIM:
+                tries.append(path)
+                raise FileExistsError(errno.EEXIST, "File exists")
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", open_)
+
+        assert make_gate().permission() == "wait"
+        assert len(tries) == 2
+
+    def test_an_abandoned_claim_that_cannot_be_moved_means_wait(
+        self, stale_claim, make_gate, tmp_path, monkeypatch
+    ):
+        def rename(src, dst, *args, **kwargs):
+            raise PermissionError(errno.EACCES, "Permission denied")
+
+        monkeypatch.setattr(os, "rename", rename)
+
+        assert make_gate().permission() == "wait"
+        assert (tmp_path / CLAIM).exists()
+
+    def test_an_abandoned_claim_that_vanishes_once_moved_means_wait(
+        self, stale_claim, make_gate, tmp_path, monkeypatch
+    ):
+        real_rename = os.rename
+
+        def rename(src, dst, *args, **kwargs):
+            real_rename(src, dst, *args, **kwargs)
+            os.unlink(dst)
+
+        monkeypatch.setattr(os, "rename", rename)
+
+        assert make_gate().permission() == "wait"
         assert not (tmp_path / CLAIM).exists()
 
 
@@ -441,6 +612,59 @@ class TestRestart:
         assert reporter.permission() == "wait"
         clock.t = BASE + FIRST
         assert reporter.permission() in ("check", "probe")
+
+    def test_a_state_file_that_cannot_be_read_is_no_pause_and_removed(
+        self, make_gate, tmp_path, monkeypatch, caplog
+    ):
+        make_gate().report_blocked("alice", False)
+        real_read_text = Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            if path == tmp_path / STATE:
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return real_read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", read_text)
+
+        assert make_gate().permission() == "check"
+        assert not (tmp_path / STATE).exists()
+        assert _count(caplog, "Ignoring unreadable") == 1
+
+    @pytest.mark.parametrize(
+        "verdict, phrase, wait",
+        [
+            ("inconclusive", "no clear answer", INCONCLUSIVE),
+            ("still blocked", "still blocked", RETRY),
+        ],
+    )
+    def test_a_probe_verdict_that_cannot_be_saved_pauses_only_the_prober(
+        self, verdict, phrase, wait, make_gate, clock, tmp_path, monkeypatch, caplog
+    ):
+        make_gate().report_blocked("old", False)
+        clock.t = BASE + FIRST
+        alice, bob = make_gate(), make_gate()
+        assert alice.permission() == "probe"
+        real_replace = os.replace
+
+        def replace(a, b, *args, **kwargs):
+            if Path(b) == tmp_path / STATE:
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_replace(a, b, *args, **kwargs)
+
+        monkeypatch.setattr(os, "replace", replace)
+
+        if verdict == "inconclusive":
+            alice.release_probe("alice", TimeoutError("timed out"))
+        else:
+            alice.report_blocked("alice", True)
+
+        assert _count(caplog, "Could not save the WAF pause") == 1
+        assert _count(caplog, phrase) == 1
+        assert not (tmp_path / CLAIM).exists()
+        assert list(tmp_path.glob("*.tmp")) == []
+        assert _as_epoch(alice.status()) == BASE + FIRST + wait
+        assert alice.permission() == "wait"
+        assert bob.permission() == "probe"
 
 
 class TestSettings:
@@ -559,3 +783,17 @@ class TestSettings:
         gate.report_blocked("alice", False)
 
         assert gate.permission() == "check"
+
+    def test_gate_without_a_folder_ignores_every_probe_report(
+        self, monkeypatch, tmp_path, clock, caplog
+    ):
+        monkeypatch.chdir(tmp_path)
+        gate = WafBackoff(None, first_seconds=FIRST, retry_seconds=RETRY, now=clock)
+
+        gate.report_blocked("alice", True)
+        gate.release_probe("alice", TimeoutError("timed out"))
+        gate.report_clear("alice", True)
+        gate.clear_claim()
+
+        assert list(tmp_path.iterdir()) == []
+        assert caplog.records == []

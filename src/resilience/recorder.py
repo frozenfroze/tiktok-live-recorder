@@ -45,7 +45,8 @@ def build_recorder(config, stop_event=None):
 
 
 class _ReportedLookups:
-    """Stands in for the API during upstream's _setup to route its room lookup."""
+    """Stands in for the API during upstream's _setup to route its room lookups,
+    the one upstream's -url helper makes inside itself included."""
 
     def __init__(self, api, lookup):
         self._api = api
@@ -56,6 +57,10 @@ class _ReportedLookups:
 
     def get_room_id_from_user(self, user):
         return self._lookup(user)
+
+    def get_room_and_user_from_url(self, live_url):
+        # Run with self as the API, so its room lookup comes back through here.
+        return type(self._api).get_room_and_user_from_url(self, live_url)
 
 
 class ResilientRecorder(TikTokRecorder):
@@ -110,8 +115,9 @@ class ResilientRecorder(TikTokRecorder):
         """Run upstream's _setup in full. False when its room lookup hit the WAF block.
 
         The room lookup's verdict reaches the gate as soon as the lookup
-        returns. When _setup makes no room lookup (-room_id or -url), a probe
-        stays pending for the loop's first check.
+        returns, -url's lookup inside upstream's URL helper included. When
+        _setup makes no room lookup (-room_id), a probe stays pending for the
+        loop's first check.
         """
         api = self.tiktok
         looked_up = False
@@ -213,16 +219,16 @@ class ResilientRecorder(TikTokRecorder):
             room_id = lookup(user)
         except UserLiveError as ex:
             if is_waf_block(ex):
-                self._gate.report_blocked(self.user, probe)
+                self._gate.report_blocked(user, probe)
             elif probe:
-                self._gate.release_probe(self.user, ex)
+                self._gate.release_probe(user, ex)
             raise
         except BaseException as ex:
             if probe:
-                self._gate.release_probe(self.user, ex)
+                self._gate.release_probe(user, ex)
             raise
         if probe:
-            self._gate.report_clear(self.user, True)
+            self._gate.report_clear(user, True)
         return room_id
 
     # Helpers

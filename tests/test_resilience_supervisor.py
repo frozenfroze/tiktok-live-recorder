@@ -229,6 +229,17 @@ class TestStartup:
 
         assert "Ignoring -user" not in caplog.text
 
+    def test_a_file_unreadable_at_start_gives_no_empty_file_warning(
+        self, make_supervisor, users_path, caplog
+    ):
+        def read(path):
+            raise OSError("users file broke")
+
+        make_supervisor(read=read).prepare(["alice"])
+
+        assert users_path.exists()
+        assert "has no users" not in caplog.text
+
 
 @pytest.fixture
 def running(make_supervisor, users_path):
@@ -388,6 +399,19 @@ class TestProcessExit:
         running.tick()
         _write(users_path, "alice", "bob")
 
+        running.tick()
+
+        assert len(spawner.of("alice")) == 2
+
+    def test_exit_and_removal_seen_on_one_tick_forget_the_user_quietly(
+        self, running, users_path, spawner, caplog
+    ):
+        spawner.of("alice")[0].end(1)
+        _write(users_path, "bob")
+
+        running.tick()
+        assert "process exited" not in caplog.text
+        _write(users_path, "alice", "bob")
         running.tick()
 
         assert len(spawner.of("alice")) == 2
@@ -677,6 +701,42 @@ class TestSpawn:
         assert flags["alice"].is_set() is True
         assert flags["bob"].is_set() is False
         assert calls == [60, 60]
+
+    def test_a_process_that_exits_is_reported_with_its_exit_code(self, setup, caplog):
+        calls = []
+
+        def sleep(seconds):
+            calls.append(seconds)
+            if len(calls) == 1:
+                alice = next(p for p in setup.processes if p.args[0].user == "alice")
+                alice.started = False
+                alice.exitcode = 3
+                return
+            raise KeyboardInterrupt
+
+        self._run(setup, sleep)
+
+        assert "@alice process exited (code 3)" in caplog.text
+
+    def test_a_second_ctrl_c_terminates_the_living_processes(self, setup):
+        class StuckProcess(FakeProcess):
+            def join(self, timeout=None):
+                raise KeyboardInterrupt
+
+        def factory(*args, **kwargs):
+            process = StuckProcess(**kwargs)
+            setup.processes.append(process)
+            return process
+
+        setup.factory = factory
+
+        def sleep(seconds):
+            raise KeyboardInterrupt
+
+        self._run(setup, sleep)
+
+        assert len(setup.processes) == 2
+        assert not any(p.started for p in setup.processes)
 
 
 class TestWafPauseAtStart:
