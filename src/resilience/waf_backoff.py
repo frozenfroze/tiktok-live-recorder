@@ -21,7 +21,7 @@ from utils.logger_manager import logger
 
 STATE_NAME = "waf-backoff.json"
 CLAIM_NAME = "waf-backoff.probe"
-DEFAULT_FIRST_HOURS = 6
+DEFAULT_FIRST_HOURS = 24
 DEFAULT_RETRY_HOURS = 24
 INCONCLUSIVE_SECONDS = 30 * 60
 ABANDONED_CLAIM_SECONDS = 10 * 60

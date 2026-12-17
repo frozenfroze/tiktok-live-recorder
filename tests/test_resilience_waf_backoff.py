@@ -729,7 +729,7 @@ class TestSettings:
         return Path(state_dir), kwargs["first_seconds"], kwargs["retry_seconds"]
 
     @pytest.mark.parametrize("value", [None, ""])
-    def test_empty_values_default_to_6_and_24_hours(self, config, built, value):
+    def test_empty_values_default_to_24_hours(self, config, built, value):
         values = (
             {}
             if value is None
@@ -739,7 +739,7 @@ class TestSettings:
         state_dir, first, retry = self._waits(config, built, **values)
 
         assert state_dir == config
-        assert first == pytest.approx(6 * 3600)
+        assert first == pytest.approx(24 * 3600)
         assert retry == pytest.approx(24 * 3600)
 
     def test_values_are_hours_with_decimals_allowed(self, config, built):
@@ -758,7 +758,7 @@ class TestSettings:
             config, built, WAF_BACKOFF_FIRST=value, WAF_BACKOFF_RETRY=value
         )
 
-        assert first == pytest.approx(6 * 3600)
+        assert first == pytest.approx(24 * 3600)
         assert retry == pytest.approx(24 * 3600)
         assert _count(caplog, "is not a positive number of hours") == 2
 
@@ -770,7 +770,7 @@ class TestSettings:
 
         assert gate.permission() == "wait"
         hours = (_as_epoch(gate.status()) - started) / 3600
-        assert hours == pytest.approx(6, abs=0.02)
+        assert hours == pytest.approx(24, abs=0.02)
 
     def test_config_dir_is_read_from_the_given_environment(self, monkeypatch, tmp_path):
         monkeypatch.setenv("CONFIG_DIR", str(tmp_path / "process-env"))
@@ -793,7 +793,7 @@ class TestSettings:
         )
 
         _, kwargs = built[-1]
-        assert kwargs["first_seconds"] == pytest.approx(6 * 3600)
+        assert kwargs["first_seconds"] == pytest.approx(24 * 3600)
         assert kwargs["retry_seconds"] == pytest.approx(24 * 3600)
         assert _count(caplog, "is not a positive number of hours") == 0
 

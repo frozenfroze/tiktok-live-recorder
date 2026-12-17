@@ -28,7 +28,7 @@ Measured against upstream's 7.8.4 release commit (`f812b8b`).
 7. **Automatic mode may start without `-user` when `CONFIG_DIR` is set**, because `users.txt` is then the source of users. Manual mode still needs a target, and automatic mode without `CONFIG_DIR` is still rejected.
 8. **The entrypoint's `sed` cookie edits run only when `CONFIG_DIR` is empty.** With it set, Python writes the cookie into the config folder (rule 2), where a cookie value cannot break a `sed` expression. Why: the bundled `/app/cookies.json` stays untouched and the cookie lives in one place.
 9. **Upstream's code is hooked, not rewritten.** The fork's automatic loop is a subclass of upstream's recorder; upstream files get small hooks only (section 3).
-10. **A WAF block pauses every user.** This is the owner's ruling: TikTok's WAF blocks an IP, not a user, so once any user's room lookup gets "Your IP is blocked by TikTok WAF", every user stops making new checks for `WAF_BACKOFF_FIRST` hours (default 6). Then whichever user's check comes due first makes one probe lookup: released ends the pause for all (the prober carries on with that check and records if live); still blocked waits `WAF_BACKOFF_RETRY` hours (default 24) before the next probe; a probe that ends in a network error or TikRec being down sets the next probe 30 minutes ahead. Recordings in progress continue to their end. A paused process still wakes each `INTERVAL` to sweep its files and see a stop request, without calling TikTok and without a log line per wake. Start-up lookups wait for the pause too, and a start-up lookup that hits the block keeps the process alive. The pause survives a container restart. Only that WAF error starts a pause: status 4003110 does not. Without `CONFIG_DIR` there is no pause and nothing changes from upstream: a block is rechecked each interval, and a block during start-up ends the process. This pause does not claim to shorten a block; it stops every user hammering TikTok while blocked.
+10. **A WAF block pauses every user.** This is the owner's ruling: TikTok's WAF blocks an IP, not a user, so once any user's room lookup gets "Your IP is blocked by TikTok WAF", every user stops making new checks for `WAF_BACKOFF_FIRST` hours (default 24; the owner saw the block still on after 6 hours). Then whichever user's check comes due first makes one probe lookup: released ends the pause for all (the prober carries on with that check and records if live); still blocked waits `WAF_BACKOFF_RETRY` hours (default 24) before the next probe; a probe that ends in a network error or TikRec being down sets the next probe 30 minutes ahead. Recordings in progress continue to their end. A paused process still wakes each `INTERVAL` to sweep its files and see a stop request, without calling TikTok and without a log line per wake. Start-up lookups wait for the pause too, and a start-up lookup that hits the block keeps the process alive. The pause survives a container restart. Only that WAF error starts a pause: status 4003110 does not. Without `CONFIG_DIR` there is no pause and nothing changes from upstream: a block is rechecked each interval, and a block during start-up ends the process. This pause does not claim to shorten a block; it stops every user hammering TikTok while blocked.
 
 ## 3. Upstream files touched
 
@@ -111,7 +111,7 @@ Environment variables:
 | `INTERVAL` | Minutes between checks (main.py's default 5 when empty). |
 | `MODE` | `automatic` (default), `manual` or `followers`. |
 | `CONFIG_DIR` | The config folder inside the container. Empty (the image default) keeps only the disk-full survival and the sweep of the output folder (with `failed/` after 3 attempts); the config folder, the work folder, `users.txt` and the WAF pause are off. |
-| `WAF_BACKOFF_FIRST` | Hours of the first WAF pause, decimals allowed. Empty means 6. |
+| `WAF_BACKOFF_FIRST` | Hours of the first WAF pause, decimals allowed. Empty means 24. |
 | `WAF_BACKOFF_RETRY` | Hours between probes while still blocked, decimals allowed. Empty means 24. |
 
 A value of `WAF_BACKOFF_FIRST` or `WAF_BACKOFF_RETRY` that is not a positive number falls back to the default with a warning. Only automatic mode reads these settings; with `CONFIG_DIR` unset they are still read (a bad value still warns) but have no effect, since there is no pause. In users-file mode the supervisor warns once and its user processes stay quiet; in automatic mode without users-file mode, each user's process warns for itself.
@@ -133,7 +133,7 @@ services:
       TIKTOK_USER: ${TIKTOK_USER}
       TIKTOK_COOKIE: ${TIKTOK_COOKIE}
       TIKTOK_DC: alisg
-      WAF_BACKOFF_FIRST: "6"
+      WAF_BACKOFF_FIRST: "24"
       WAF_BACKOFF_RETRY: "24"
     volumes:
       - /DATA/AppData/tiktok-live-recorder/config:/app/config
@@ -186,4 +186,4 @@ Resolve conflicts keeping the hooks in section 3 (for `pyproject.toml` and `uv.l
 
 ---
 
-**Last Updated**: 2026-12-12
+**Last Updated**: 2026-12-17
