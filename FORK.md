@@ -14,13 +14,13 @@ Measured against upstream's 7.8.4 release commit (`f812b8b`).
 |---|---|---|
 | `Dockerfile` | Removes any `/app/recordings` folder from the build, creates `/recordings` (mode 777), symlinks `/app/recordings` to it, and declares `VOLUME /recordings`. | Recordings land on a host volume, not inside the container. |
 | `Dockerfile` | Environment defaults `TIKTOK_USER=""`, `TIKTOK_COOKIE=""`, `TIKTOK_DC=""`, `INTERVAL=""`, `MODE="automatic"`. | The container is configured entirely by environment variables. |
-| `src/entrypoint.sh` | Writes `TIKTOK_COOKIE` into `sessionid_ss` and `TIKTOK_DC` into `tt-target-idc` of `/app/cookies.json` with `sed` when they are set. | The session cookie comes from the environment, not a hand-edited file. |
+| `src/entrypoint.sh` | Writes `TIKTOK_COOKIE` into `sessionid_ss` and `TIKTOK_DC` into `tt-target-idc` of `/app/cookies.json` with `sed` when they are set. | The session cookie comes from the environment, not a hand-edited file. With `CONFIG_DIR` set this does not apply (group B, rules 2 and 8). |
 | `src/entrypoint.sh` | Passes `-automatic_interval "$INTERVAL"` only when `INTERVAL` is set, and always passes `-mode "$MODE" -user "$TIKTOK_USER" -output /recordings`. | An unset `INTERVAL` keeps main.py's own default; the mode, users and output folder come from the environment. |
 
 ### Group B: resilient recording
 
 1. **A full disk never ends a user's automatic loop.** A write that fails with "no space left" (errno 28) or a quota error ends that recording only: the raw file is kept, nothing is converted at once, and the user is checked again after `INTERVAL` minutes. A disk that fills mid-stream logs two error lines: upstream's own "Unexpected error during recording" (with a traceback), which the fork cannot remove without editing upstream, then the fork's "Disk full while recording" line. Other write errors (I/O error, read-only disk, permission) still end the process as upstream does; under the supervisor it is then restarted (rule 6). Why: upstream's `start_recording` writes its buffer a second time in a `finally`, the second `OSError` leaves the loop, and that user was never checked again.
-2. **A config folder (`CONFIG_DIR`) holds everything that is not a finished video.** `cookies.json`, `telegram.json`, the log `tiktok-recorder.log`, `users.txt`, the WAF pause state, and a `recordings/` work folder. Missing `cookies.json` and `telegram.json` are copied from the bundled defaults on every start, each on its own and never over an existing file. With `CONFIG_DIR` set, `TIKTOK_COOKIE` and `TIKTOK_DC` are written into `CONFIG_DIR/cookies.json` on every start when they are not empty, keeping every other key; the cookie value is never logged. A `CONFIG_DIR/cookies.json` that is not valid JSON, or a `CONFIG_DIR` that cannot be created or written, stops the program at start with the error and no fallback. The work folder is used in automatic mode only: manual and followers modes still record and convert in the output folder, with no sweep and no `users.txt`; for them `CONFIG_DIR` only moves `cookies.json`, `telegram.json` and the log. With `CONFIG_DIR` unset nothing moves: the bundled files beside the code, the log in the working folder, recordings in the output folder. Why: the config folder sits on a fast disk separate from the recordings disk, so a full recordings disk cannot stop a recording, and settings survive image rebuilds.
+2. **A config folder (`CONFIG_DIR`) holds everything that is not a finished video.** `tiktok_sessionid_ss.txt`, `cookies.json`, `telegram.json`, the log `tiktok-recorder.log`, `users.txt`, the WAF pause state, and a `recordings/` work folder. Missing `cookies.json` and `telegram.json` are copied from the bundled defaults on every start, each on its own and never over an existing file. With `CONFIG_DIR` set, the content of `CONFIG_DIR/tiktok_sessionid_ss.txt` (surrounding whitespace removed) and `TIKTOK_DC` are written into `CONFIG_DIR/cookies.json` as `sessionid_ss` and `tt-target-idc` on every start when they are not empty, keeping every other key; the cookie value is never logged. `TIKTOK_COOKIE` is ignored. A missing or empty `tiktok_sessionid_ss.txt` logs a warning and keeps the `sessionid_ss` already in `cookies.json`. A `CONFIG_DIR/cookies.json` that is not valid JSON, or a `CONFIG_DIR` that cannot be created or written, stops the program at start with the error and no fallback. The work folder is used in automatic mode only: manual and followers modes still record and convert in the output folder, with no sweep and no `users.txt`; for them `CONFIG_DIR` only moves the cookie files, `telegram.json` and the log. With `CONFIG_DIR` unset nothing moves: the bundled files beside the code, the log in the working folder, recordings in the output folder. Why: the config folder sits on a fast disk separate from the recordings disk, so a full recordings disk cannot stop a recording, and settings survive image rebuilds.
 3. **Only a finished `.mp4` reaches the output folder, whole or not at all.** With `CONFIG_DIR` set, automatic mode records and converts raw files in `CONFIG_DIR/recordings` (manual and followers modes keep the output folder, rule 2). With `-telegram`, only upstream's conversion right after a recording uploads, sending the `.mp4` from the work folder before it is moved (a `.mp4` the sweep converts later is not sent); the Telethon session (`tiktok_live_recorder_session`) is not moved to `CONFIG_DIR` and stays in the working folder. A finished `.mp4` is copied to `<output>/<name>.partial`, its size is compared, the copy is flushed to disk and renamed to `<name>`, and only once the output folder is flushed too is the work copy deleted (a mount that cannot flush a folder at all skips that flush). A failed copy or rename removes the `.partial` file and keeps the work copy for the next check. An existing destination is replaced; a work folder that is the output folder moves nothing. Why: a half-copied `.mp4` in the output folder looks like a recording but does not play.
 4. **Each user's process sweeps its own leftover files on every check.** It scans the work folder and the output folder (top level only, never `failed/`), and touches only files whose name parses as that exact user's recording, plus that user's failure counts whose raw file is gone (rule 5). In order: an `.mp4` beside its own raw file is a broken conversion and is deleted; a raw file idle for 1 hour is converted in place (raw leftovers in the output folder are converted there, not copied first); a finished `.mp4` in the work folder is moved to the output folder, retried on every check while the move fails. A raw file is not converted, and a failed conversion is not counted, while its folder has less free space than the raw file's size. The sweep runs only between checks, so a user's waiting files wait while that user records. Why: anything a crash, a full disk or a failed conversion leaves behind is repaired by the next check instead of stranded.
 5. **Three failed conversions send a raw file to `<output>/failed/`.** Only the sweep's conversions are counted (upstream's conversion right after a recording is not), so a file gets at most four tries. The count is kept in `CONFIG_DIR/recordings/<raw name>.attempts`, so it survives a restart; with `CONFIG_DIR` unset it is kept in memory. The move renames when both folders are on one disk and uses the safe move otherwise. If the move itself fails, the raw file stays, is not converted again, and only the move is retried. A count whose raw file is no longer in the work folder or the output folder (removed by hand) is deleted by the sweep, but only on a check where both folders could be listed. Why: a file that cannot be converted must not be retried for ever, nor deleted.
@@ -67,7 +67,7 @@ Measured against upstream's 7.8.4 release commit (`f812b8b`).
 | Rule | Tests (file, class) |
 |---|---|
 | 1. Disk full keeps the loop | `tests/test_resilience_recorder.py` `TestDiskFull`, `TestDiskFullDetection`, `TestCheckLoop`; `tests/test_resilience_wiring.py` `TestRootCause` |
-| 2. Config folder paths, log, seeding, cookie write | `tests/test_resilience_paths.py` `TestConfigDir`, `TestConfigFileLocations`, `TestLogFile`; `tests/test_resilience_config_setup.py` `TestSeeding`, `TestCookieEnv`; `tests/test_resilience_wiring.py` `TestMainStartup` |
+| 2. Config folder paths, log, seeding, cookie write | `tests/test_resilience_paths.py` `TestConfigDir`, `TestConfigFileLocations`, `TestLogFile`; `tests/test_resilience_config_setup.py` `TestSeeding`, `TestCookieSources`; `tests/test_resilience_wiring.py` `TestMainStartup` |
 | 2. Recording into the work folder, automatic mode only | `tests/test_resilience_recorder.py` `TestRecordingFolder`, `TestBuildRecorder` |
 | 3. Safe move | `tests/test_resilience_storage.py` `TestSafeMove`, `TestDurableMove`; `tests/test_resilience_sweep.py` `TestMoveFinished` |
 | 3. Telegram uploads from the work folder | `tests/test_resilience_recorder.py` `TestRecordingFolder` |
@@ -88,7 +88,7 @@ Rule 8 (`entrypoint.sh`) and the Docker defaults have no automated test; they ar
 Context: upstream changes `automatic_mode` and `start_recording` often. Decision: `ResilientRecorder` subclasses `TikTokRecorder`, replaces `automatic_mode` and wraps `_setup`; `start_recording`, `manual_mode` and `_build_output_path` run unchanged, and recording into the work folder only needs `self.output` pointed at it. Alternatives: catch disk full inside `start_recording`, or add hooks inside upstream's loop. Trade-off: no merge conflicts in upstream's most-changed file, but if upstream changes its `automatic_mode` body the fork does not inherit it. That is the first item on the re-check list (section 9), and `TestUpstreamContracts` fails when a name the fork depends on changes.
 
 **Python instead of `sed` for the config folder.**
-Context: the entrypoint already wrote the cookie with `sed` into the bundled file. Decision: with `CONFIG_DIR` set, `prepare_config_dir` seeds the folder and writes `TIKTOK_COOKIE` and `TIKTOK_DC` into `CONFIG_DIR/cookies.json` as JSON. Alternatives: extend the `sed` lines to the config folder. Trade-off: the write is tested and a cookie containing `/` or `&` cannot break it; the old `sed` path stays for containers without `CONFIG_DIR`.
+Context: the entrypoint already wrote the cookie with `sed` into the bundled file. Decision: with `CONFIG_DIR` set, `prepare_config_dir` seeds the folder and writes the cookie from `tiktok_sessionid_ss.txt` and `TIKTOK_DC` into `CONFIG_DIR/cookies.json` as JSON. Alternatives: extend the `sed` lines to the config folder. Trade-off: the write is tested and a cookie containing `/` or `&` cannot break it; the old `sed` path stays for containers without `CONFIG_DIR`.
 
 **Where the attempt counter lives.**
 Context: three failed conversions must survive a restart, and nothing extra may appear in the output folder. Decision: a small `<raw name>.attempts` file in `CONFIG_DIR/recordings`, even for raw files in the output folder; in memory when `CONFIG_DIR` is unset. Alternatives: a counter file beside the raw file, or one shared state file. Trade-off: the count restarts after a container restart only when `CONFIG_DIR` is unset.
@@ -106,7 +106,7 @@ Environment variables:
 | Variable | Meaning |
 |---|---|
 | `TIKTOK_USER` | Comma-separated usernames. In automatic mode with `CONFIG_DIR` set, used only to create `users.txt` on first start. |
-| `TIKTOK_COOKIE` | The `sessionid_ss` cookie value. |
+| `TIKTOK_COOKIE` | The `sessionid_ss` cookie value, used only when `CONFIG_DIR` is empty. With `CONFIG_DIR` set, put the value in `CONFIG_DIR/tiktok_sessionid_ss.txt` instead. |
 | `TIKTOK_DC` | The `tt-target-idc` data center (for example `alisg`). Global for all users. |
 | `INTERVAL` | Minutes between checks (main.py's default 5 when empty). |
 | `MODE` | `automatic` (default), `manual` or `followers`. |
@@ -131,7 +131,6 @@ services:
       INTERVAL: "5"
       CONFIG_DIR: /app/config
       TIKTOK_USER: ${TIKTOK_USER}
-      TIKTOK_COOKIE: ${TIKTOK_COOKIE}
       TIKTOK_DC: alisg
       WAF_BACKOFF_FIRST: "24"
       WAF_BACKOFF_RETRY: "24"
@@ -142,16 +141,17 @@ services:
 
 ```
 # .env (never committed)
-TIKTOK_COOKIE=<sessionid_ss value>
 TIKTOK_USER=<comma-separated names, used only to create users.txt on first start>
 RECORDINGS_DIR=<host folder for finished recordings>
 ```
+
+`tiktok_sessionid_ss.txt` holds only the `sessionid_ss` cookie value, on one line.
 
 `users.txt` format: one username per line; surrounding spaces and one leading `@` are removed; blank lines and lines starting with `#` are ignored (a `#` elsewhere is part of the name); a name listed twice counts once; names are used exactly as typed. An empty file means no users.
 
 What each folder holds:
 
-- Config folder: `cookies.json`, `telegram.json`, `users.txt`, `tiktok-recorder.log` (rotated at 5 MB), `waf-backoff.json` while a WAF pause is on, `waf-backoff.probe` while a probe is running, and `recordings/`.
+- Config folder: `tiktok_sessionid_ss.txt` (created by hand), `cookies.json`, `telegram.json`, `users.txt`, `tiktok-recorder.log` (rotated at 5 MB), `waf-backoff.json` while a WAF pause is on, `waf-backoff.probe` while a probe is running, and `recordings/`.
 - `recordings/` (work folder): raw recordings (`TK_<user>_<timestamp>_flv.mp4` or `_hls.ts`), conversions in progress, finished `.mp4` files waiting to be moved, and `<raw name>.attempts` counters.
 - `/recordings` (output folder): finished `.mp4` files only, plus `failed/` for raw files that could not be converted after 3 attempts. A `<name>.partial` file appears only during a copy.
 

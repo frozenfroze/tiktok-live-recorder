@@ -9,12 +9,25 @@ from resilience.paths import config_dir
 from utils.logger_manager import logger
 
 DEFAULT_FILES = ("cookies.json", "telegram.json")
-COOKIE_ENV_KEYS = (("TIKTOK_COOKIE", "sessionid_ss"), ("TIKTOK_DC", "tt-target-idc"))
+SESSION_COOKIE_FILE = "tiktok_sessionid_ss.txt"
+
+
+def _read_session_cookie(folder):
+    """The cookie in tiktok_sessionid_ss.txt, or "" with a warning when there is none."""
+    path = folder / SESSION_COOKIE_FILE
+    value = path.read_text(encoding="utf-8-sig").strip() if path.exists() else ""
+    if not value:
+        logger.warning(
+            f"{path} is missing or empty: keeping the sessionid_ss in cookies.json"
+        )
+    return value
 
 
 def prepare_config_dir(defaults_dir, environ=os.environ):
-    """Create the config folder, seed missing defaults, write the cookie env values.
+    """Create the config folder, seed missing defaults, write the cookie values.
 
+    sessionid_ss comes from tiktok_sessionid_ss.txt in the config folder and
+    tt-target-idc from TIKTOK_DC; an empty value leaves its key unchanged.
     Does nothing when CONFIG_DIR is unset. A cookies.json in the config folder
     that is not valid JSON raises and is left untouched.
     """
@@ -33,9 +46,12 @@ def prepare_config_dir(defaults_dir, environ=os.environ):
     cookies_path = folder / "cookies.json"
     cookies = json.loads(cookies_path.read_text(encoding="utf-8"))
 
+    values = {
+        "sessionid_ss": _read_session_cookie(folder),
+        "tt-target-idc": environ.get("TIKTOK_DC"),
+    }
     updated = []
-    for env_name, key in COOKIE_ENV_KEYS:
-        value = environ.get(env_name)
+    for key, value in values.items():
         if value:
             cookies[key] = value
             updated.append(key)

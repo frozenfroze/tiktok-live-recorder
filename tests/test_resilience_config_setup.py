@@ -1,6 +1,6 @@
 # Rule: plan section 4E, preparing the config folder at start (approval item 18).
 # Checks first-start seeding of cookies.json and telegram.json, and the write of
-# TIKTOK_COOKIE and TIKTOK_DC into the config folder's cookies.json.
+# tiktok_sessionid_ss.txt and TIKTOK_DC into the config folder's cookies.json.
 # A pass means a fresh config folder gets working defaults, hand-made files are
 # never overwritten, the cookie lands in the config folder (never in a log
 # line), and a broken cookies.json or a config folder that cannot be created
@@ -42,6 +42,11 @@ def config(monkeypatch, tmp_path):
 
 def _environ(config, **values):
     return {"CONFIG_DIR": str(config), **values}
+
+
+def _write_session(config, text):
+    config.mkdir(exist_ok=True)
+    (config / "tiktok_sessionid_ss.txt").write_text(text, encoding="utf-8")
 
 
 def _read(path):
@@ -120,21 +125,18 @@ class TestSeeding:
         assert _read(defaults_dir / "cookies.json") == DEFAULT_COOKIES
 
 
-class TestCookieEnv:
-    """TIKTOK_COOKIE and TIKTOK_DC are written into the config folder's cookies.json."""
+class TestCookieSources:
+    """The session cookie file and TIKTOK_DC are written into cookies.json."""
 
     def test_cookie_and_data_center_are_written_keeping_other_keys(
         self, config, defaults_dir
     ):
-        config.mkdir()
+        _write_session(config, "new-cookie")
         (config / "cookies.json").write_text(
             json.dumps({"sessionid_ss": "old", "tt-target-idc": "old", "other": "x"})
         )
 
-        prepare_config_dir(
-            defaults_dir,
-            environ=_environ(config, TIKTOK_COOKIE="new-cookie", TIKTOK_DC="alisg"),
-        )
+        prepare_config_dir(defaults_dir, environ=_environ(config, TIKTOK_DC="alisg"))
 
         assert _read(config / "cookies.json") == {
             "sessionid_ss": "new-cookie",
@@ -143,9 +145,9 @@ class TestCookieEnv:
         }
 
     def test_cookie_is_written_into_a_freshly_seeded_file(self, config, defaults_dir):
-        prepare_config_dir(
-            defaults_dir, environ=_environ(config, TIKTOK_COOKIE="new-cookie")
-        )
+        _write_session(config, "new-cookie")
+
+        prepare_config_dir(defaults_dir, environ=_environ(config))
 
         assert _read(config / "cookies.json") == {
             "sessionid_ss": "new-cookie",
@@ -153,22 +155,19 @@ class TestCookieEnv:
         }
 
     def test_bundled_cookies_file_is_not_modified(self, config, defaults_dir):
-        prepare_config_dir(
-            defaults_dir,
-            environ=_environ(config, TIKTOK_COOKIE="new-cookie", TIKTOK_DC="alisg"),
-        )
+        _write_session(config, "new-cookie")
+
+        prepare_config_dir(defaults_dir, environ=_environ(config, TIKTOK_DC="alisg"))
 
         assert _read(defaults_dir / "cookies.json") == DEFAULT_COOKIES
 
     def test_empty_values_leave_their_keys_unchanged(self, config, defaults_dir):
-        config.mkdir()
+        _write_session(config, " \n")
         (config / "cookies.json").write_text(
             json.dumps({"sessionid_ss": "hand", "tt-target-idc": "hand-dc"})
         )
 
-        prepare_config_dir(
-            defaults_dir, environ=_environ(config, TIKTOK_COOKIE="", TIKTOK_DC="")
-        )
+        prepare_config_dir(defaults_dir, environ=_environ(config, TIKTOK_DC=""))
 
         assert _read(config / "cookies.json") == {
             "sessionid_ss": "hand",
@@ -178,10 +177,9 @@ class TestCookieEnv:
     def test_cookie_value_never_appears_in_the_log(self, config, defaults_dir, caplog):
         caplog.set_level(logging.DEBUG)
 
-        prepare_config_dir(
-            defaults_dir,
-            environ=_environ(config, TIKTOK_COOKIE="very-secret-cookie-value"),
-        )
+        _write_session(config, "very-secret-cookie-value")
+
+        prepare_config_dir(defaults_dir, environ=_environ(config))
 
         assert "Updated sessionid_ss" in caplog.text
         assert "very-secret-cookie-value" not in caplog.text
@@ -191,15 +189,15 @@ class TestCookieEnv:
     ):
         prepare_config_dir(defaults_dir, environ=_environ(config))
 
+        _write_session(config, "new-cookie")
+
         def full_disk(self, *args, **kwargs):
             raise OSError(errno.ENOSPC, "No space left on device", str(self))
 
         monkeypatch.setattr(Path, "write_text", full_disk)
 
         with pytest.raises(OSError) as raised:
-            prepare_config_dir(
-                defaults_dir, environ=_environ(config, TIKTOK_COOKIE="new-cookie")
-            )
+            prepare_config_dir(defaults_dir, environ=_environ(config))
 
         assert raised.value.errno == errno.ENOSPC
         assert json.loads((config / "cookies.json").read_bytes()) == DEFAULT_COOKIES
@@ -207,13 +205,46 @@ class TestCookieEnv:
     def test_invalid_cookies_file_stops_start_up_and_is_left_untouched(
         self, config, defaults_dir
     ):
-        config.mkdir()
+        _write_session(config, "new-cookie")
         broken = '{"sessionid_ss": "x",'
         (config / "cookies.json").write_text(broken)
 
         with pytest.raises(ValueError):
-            prepare_config_dir(
-                defaults_dir, environ=_environ(config, TIKTOK_COOKIE="new-cookie")
-            )
+            prepare_config_dir(defaults_dir, environ=_environ(config))
 
         assert (config / "cookies.json").read_text() == broken
+
+    @pytest.mark.parametrize(
+        "text", ["new-cookie\n", "  new-cookie\r\n", "\ufeffnew-cookie"]
+    )
+    def test_surrounding_whitespace_and_bom_are_removed(
+        self, config, defaults_dir, text
+    ):
+        _write_session(config, text)
+
+        prepare_config_dir(defaults_dir, environ=_environ(config))
+
+        assert _read(config / "cookies.json")["sessionid_ss"] == "new-cookie"
+
+    def test_file_wins_and_the_env_cookie_is_ignored(self, config, defaults_dir):
+        _write_session(config, "from-file")
+
+        prepare_config_dir(
+            defaults_dir, environ=_environ(config, TIKTOK_COOKIE="from-env")
+        )
+
+        assert _read(config / "cookies.json")["sessionid_ss"] == "from-file"
+
+    def test_missing_file_keeps_the_cookie_and_warns(
+        self, config, defaults_dir, caplog
+    ):
+        config.mkdir()
+        (config / "cookies.json").write_text(json.dumps({"sessionid_ss": "kept"}))
+
+        prepare_config_dir(
+            defaults_dir, environ=_environ(config, TIKTOK_COOKIE="from-env")
+        )
+
+        assert _read(config / "cookies.json") == {"sessionid_ss": "kept"}
+        assert "tiktok_sessionid_ss.txt" in caplog.text
+        assert "from-env" not in caplog.text
